@@ -314,6 +314,8 @@
   }
   .mic-toggle:hover, .mic-toggle:focus-visible { background: rgba(61, 220, 212, 0.24); }
   .mic-toggle:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
+  .mic-toggle:disabled { opacity: 0.5; cursor: not-allowed; }
+  .mic-toggle:disabled:hover { background: var(--cyan-soft); }
   .mic-toggle .mdot {
     width: 8px; height: 8px; border-radius: 50%; background: var(--cyan);
     box-shadow: 0 0 8px var(--cyan);
@@ -416,7 +418,7 @@
           <span>&middot;</span>
           <span id="datestr">-- --- ----</span>
           <span>&middot;</span>
-          <span class="badge-sim">LINK: SIMULATED</span>
+          <span class="badge-sim" id="linkBadge">LINK: SIMULATED</span>
         </div>
       </div>
     </div>
@@ -491,8 +493,8 @@
           <span class="mdot"></span> <span id="micLabel">LISTEN</span>
         </button>
 
-        <div class="transcript">
-          <div class="transcript-label">EXAMPLE INTERACTION &middot; NOT LIVE YET</div>
+        <div class="transcript" id="transcript">
+          <div class="transcript-label" id="transcriptLabel">EXAMPLE INTERACTION &middot; NOT LIVE YET</div>
           <p><span class="who you">YOU</span><br /><span class="line">What's on my schedule today?</span></p>
           <p><span class="who ai">JARVIS</span><br /><span class="line">Three items &mdash; the kali-setup push, sub-agent spec review at 17:30, and voice layer planning at 13:00.</span></p>
         </div>
@@ -685,16 +687,146 @@
   var systemVal = document.getElementById('systemVal');
   var caption = document.getElementById('presenceCaption');
   var sub = document.getElementById('presenceSub');
+  var linkBadge = document.getElementById('linkBadge');
+  var transcriptEl = document.getElementById('transcript');
+  var transcriptLabel = document.getElementById('transcriptLabel');
+
+  // ---- voice pipeline: mic -> /ws/voice -> Whisper -> Claude -> ElevenLabs ----
+  var ws = null;
+  var mediaRecorder = null;
+  var audioChunks = [];
+  var transcriptCleared = false;
+  var PHASE = { IDLE: 'idle', RECORDING: 'recording', PROCESSING: 'processing', SPEAKING: 'speaking' };
+  var phase = PHASE.IDLE;
+
+  function setPresence(newPhase, captionText, subText) {
+    phase = newPhase;
+    listening = (newPhase === PHASE.RECORDING || newPhase === PHASE.SPEAKING);
+    statusVal.textContent = newPhase === PHASE.IDLE ? 'STANDBY' : 'ONLINE';
+    systemVal.textContent = { idle: 'IDLE', recording: 'LISTENING', processing: 'THINKING', speaking: 'SPEAKING' }[newPhase];
+    caption.textContent = captionText;
+    sub.textContent = subText;
+  }
+
+  function addTranscriptLine(who, text) {
+    if (!transcriptCleared) {
+      transcriptEl.querySelectorAll('p').forEach(function (p) { p.remove(); });
+      transcriptLabel.textContent = 'LIVE SESSION';
+      transcriptCleared = true;
+    }
+    var p = document.createElement('p');
+    var whoSpan = document.createElement('span');
+    whoSpan.className = 'who ' + (who === 'YOU' ? 'you' : 'ai');
+    whoSpan.textContent = who;
+    var br = document.createElement('br');
+    var lineSpan = document.createElement('span');
+    lineSpan.className = 'line';
+    lineSpan.textContent = text;
+    p.appendChild(whoSpan);
+    p.appendChild(br);
+    p.appendChild(lineSpan);
+    transcriptEl.appendChild(p);
+    transcriptEl.scrollTop = transcriptEl.scrollHeight;
+  }
+
+  function connectSocket() {
+    var proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    var socket = new WebSocket(proto + '//' + location.host + '/ws/voice');
+    socket.binaryType = 'arraybuffer';
+
+    socket.addEventListener('open', function () {
+      linkBadge.textContent = 'LINK: LOCAL BACKEND';
+    });
+    socket.addEventListener('close', function () {
+      linkBadge.textContent = 'LINK: DISCONNECTED';
+    });
+    socket.addEventListener('error', function () {
+      linkBadge.textContent = 'LINK: UNAVAILABLE';
+    });
+
+    socket.addEventListener('message', function (evt) {
+      if (typeof evt.data === 'string') {
+        var msg;
+        try { msg = JSON.parse(evt.data); } catch (e) { return; }
+        if (msg.type === 'transcript') {
+          addTranscriptLine('YOU', msg.text);
+        } else if (msg.type === 'reply') {
+          addTranscriptLine('JARVIS', msg.text);
+        } else if (msg.type === 'error') {
+          addTranscriptLine('JARVIS', '[' + msg.stage + ' error] ' + msg.message);
+          micBtn.disabled = false;
+          setPresence(PHASE.IDLE, 'SYSTEM ON STANDBY', 'Press listen to start a session');
+        }
+      } else {
+        // binary MP3 reply audio
+        var blob = new Blob([evt.data], { type: 'audio/mpeg' });
+        var url = URL.createObjectURL(blob);
+        var audio = new Audio(url);
+        setPresence(PHASE.SPEAKING, 'SYSTEM SPEAKING', 'Playing response');
+        audio.addEventListener('ended', function () {
+          URL.revokeObjectURL(url);
+          micBtn.disabled = false;
+          setPresence(PHASE.IDLE, 'SYSTEM ON STANDBY', 'Press listen to start a session');
+        });
+        audio.play().catch(function () {
+          micBtn.disabled = false;
+          setPresence(PHASE.IDLE, 'SYSTEM ON STANDBY', 'Press listen to start a session');
+        });
+      }
+    });
+
+    return socket;
+  }
+
+  ws = connectSocket();
 
   micBtn.addEventListener('click', function () {
-    listening = !listening;
-    micBtn.setAttribute('data-active', listening ? 'true' : 'false');
-    micBtn.setAttribute('aria-pressed', listening ? 'true' : 'false');
-    micLabel.textContent = listening ? 'STOP' : 'LISTEN';
-    statusVal.textContent = listening ? 'ONLINE' : 'STANDBY';
-    systemVal.textContent = listening ? 'LISTENING' : 'IDLE';
-    caption.textContent = listening ? 'SYSTEM ACTIVE & LISTENING' : 'SYSTEM ON STANDBY';
-    sub.textContent = listening ? 'Speech recognition active (simulated)' : 'Press listen to start a session';
+    if (phase === PHASE.IDLE) {
+      startRecording();
+    } else if (phase === PHASE.RECORDING) {
+      stopRecording();
+    }
   });
+
+  function startRecording() {
+    if (!navigator.mediaDevices || !window.MediaRecorder) {
+      addTranscriptLine('JARVIS', 'This browser does not support microphone capture.');
+      return;
+    }
+    navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
+      audioChunks = [];
+      var mimeType = MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : '';
+      mediaRecorder = mimeType ? new MediaRecorder(stream, { mimeType: mimeType }) : new MediaRecorder(stream);
+      mediaRecorder.addEventListener('dataavailable', function (e) {
+        if (e.data.size > 0) audioChunks.push(e.data);
+      });
+      mediaRecorder.addEventListener('stop', function () {
+        stream.getTracks().forEach(function (t) { t.stop(); });
+        var blob = new Blob(audioChunks, { type: mediaRecorder.mimeType || 'audio/webm' });
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(blob);
+          micBtn.disabled = true;
+          setPresence(PHASE.PROCESSING, 'PROCESSING', 'Transcribing and thinking…');
+        } else {
+          addTranscriptLine('JARVIS', 'Voice backend not reachable — start it with: python backend/server.py');
+          setPresence(PHASE.IDLE, 'SYSTEM ON STANDBY', 'Press listen to start a session');
+        }
+      });
+      mediaRecorder.start();
+      micLabel.textContent = 'STOP';
+      micBtn.setAttribute('data-active', 'true');
+      micBtn.setAttribute('aria-pressed', 'true');
+      setPresence(PHASE.RECORDING, 'SYSTEM ACTIVE & LISTENING', 'Speech recognition active — click stop when done');
+    }).catch(function () {
+      addTranscriptLine('JARVIS', 'Microphone permission was denied.');
+    });
+  }
+
+  function stopRecording() {
+    micLabel.textContent = 'LISTEN';
+    micBtn.setAttribute('data-active', 'false');
+    micBtn.setAttribute('aria-pressed', 'false');
+    if (mediaRecorder && mediaRecorder.state !== 'inactive') mediaRecorder.stop();
+  }
 })();
 </script>

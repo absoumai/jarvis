@@ -1,8 +1,14 @@
 .DS_Store
 *.bak.*
+__pycache__/
+*.pyc
 
 # real personal data — this repo is public, never commit these
 briefings/*.md
 context/about_me.md
 context/faq.md
 !briefings/.gitkeep
+
+# secrets and local env — never commit these
+backend/.env
+backend/.venv/
