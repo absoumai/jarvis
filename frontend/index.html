@@ -381,6 +381,7 @@
     border: 1px solid;
   }
   .int-state.avail { color: var(--good); border-color: rgba(74, 222, 128, 0.35); background: rgba(74, 222, 128, 0.06); }
+  .int-state.standby { color: var(--warn); border-color: rgba(245, 166, 35, 0.35); background: rgba(245, 166, 35, 0.06); }
   .int-state.none { color: var(--ink-faint); border-color: var(--edge); background: transparent; }
 
   .meter { margin-top: 0.95rem; }
@@ -485,12 +486,12 @@
         <div class="orb-wrap"><canvas id="orb" width="280" height="280"></canvas></div>
 
         <div class="presence-caption" id="presenceCaption">SYSTEM ON STANDBY</div>
-        <div class="presence-sub" id="presenceSub">Press listen to start a session</div>
+        <div class="presence-sub" id="presenceSub">Press start session to begin</div>
 
         <canvas id="wave" width="600" height="56"></canvas>
 
         <button class="mic-toggle" id="micBtn" data-active="false" aria-pressed="false">
-          <span class="mdot"></span> <span id="micLabel">LISTEN</span>
+          <span class="mdot"></span> <span id="micLabel">START SESSION</span>
         </button>
 
         <div class="transcript" id="transcript">
@@ -505,7 +506,11 @@
     <div class="col">
       <div class="card">
         <div class="card-hd"><span class="mk">&#9670;</span> AGENT STATUS</div>
-        <div class="card-sub">target architecture &mdash; not yet wired</div>
+        <div class="card-sub" id="agentSub">target architecture &mdash; not yet wired</div>
+        <div class="agent-row">
+          <span class="agent-name"><span class="sw planned" id="swVoice"></span>VOICE PIPELINE</span>
+          <span class="status-pill planned" id="pillVoice">CHECKING</span>
+        </div>
         <div class="agent-row">
           <span class="agent-name"><span class="sw planned"></span>ORCHESTRATOR</span>
           <span class="status-pill planned">PLANNED</span>
@@ -545,6 +550,20 @@
         <div class="int-row">
           <span class="int-name">Meta Ads<small>no account yet</small></span>
           <span class="int-state none">NOT CONNECTED</span>
+        </div>
+
+        <div class="card-sub" style="margin-top:0.85rem">voice stack &mdash; live from backend</div>
+        <div class="int-row">
+          <span class="int-name">Whisper<small>OpenAI speech-to-text</small></span>
+          <span class="int-state none" id="intWhisper">CHECKING…</span>
+        </div>
+        <div class="int-row">
+          <span class="int-name">Claude<small>Anthropic reply engine</small></span>
+          <span class="int-state none" id="intClaude">CHECKING…</span>
+        </div>
+        <div class="int-row">
+          <span class="int-name">ElevenLabs<small>text-to-speech</small></span>
+          <span class="int-state none" id="intElevenlabs">CHECKING…</span>
         </div>
 
         <div class="meter">
@@ -587,6 +606,75 @@
   }
   loadTick();
   setInterval(loadTick, 2200);
+
+  // voice stack status — polls the backend /api/status endpoint
+  var intWhisper = document.getElementById('intWhisper');
+  var intClaude = document.getElementById('intClaude');
+  var intElevenlabs = document.getElementById('intElevenlabs');
+  var swVoice = document.getElementById('swVoice');
+  var pillVoice = document.getElementById('pillVoice');
+  var agentSub = document.getElementById('agentSub');
+
+  function setIntState(el, ready, offline) {
+    if (offline) {
+      el.textContent = 'UNREACHABLE';
+      el.className = 'int-state none';
+      return;
+    }
+    if (ready) {
+      el.textContent = 'READY';
+      el.className = 'int-state avail';
+    } else {
+      el.textContent = 'NOT CONFIGURED';
+      el.className = 'int-state none';
+    }
+  }
+
+  function applyVoiceStatus(data) {
+    setIntState(intWhisper, data.whisper_configured, false);
+    setIntState(intClaude, data.claude_configured, false);
+    setIntState(intElevenlabs, data.elevenlabs_configured, false);
+
+    var readyCount = [data.whisper_configured, data.claude_configured, data.elevenlabs_configured]
+      .filter(Boolean).length;
+
+    if (readyCount === 3) {
+      swVoice.className = 'sw active';
+      pillVoice.className = 'status-pill active';
+      pillVoice.textContent = 'ACTIVE';
+      agentSub.textContent = 'voice pipeline live \u2014 orchestrator agents still planned';
+    } else if (readyCount > 0) {
+      swVoice.className = 'sw standby';
+      pillVoice.className = 'status-pill standby';
+      pillVoice.textContent = 'PARTIAL';
+      agentSub.textContent = readyCount + '/3 voice keys configured in backend/.env';
+    } else {
+      swVoice.className = 'sw planned';
+      pillVoice.className = 'status-pill planned';
+      pillVoice.textContent = 'OFFLINE';
+      agentSub.textContent = 'backend reachable \u2014 add API keys to backend/.env';
+    }
+  }
+
+  function markVoiceStatusOffline() {
+    [intWhisper, intClaude, intElevenlabs].forEach(function (el) { setIntState(el, false, true); });
+    swVoice.className = 'sw planned';
+    pillVoice.className = 'status-pill planned';
+    pillVoice.textContent = 'OFFLINE';
+    agentSub.textContent = 'start backend with uvicorn to see live status';
+  }
+
+  function refreshVoiceStatus() {
+    fetch('/api/status')
+      .then(function (resp) {
+        if (!resp.ok) throw new Error('bad status');
+        return resp.json();
+      })
+      .then(applyVoiceStatus)
+      .catch(markVoiceStatusOffline);
+  }
+  refreshVoiceStatus();
+  setInterval(refreshVoiceStatus, 15000);
 
   // orb + waveform
   var orbCanvas = document.getElementById('orb');
@@ -692,18 +780,27 @@
   var transcriptLabel = document.getElementById('transcriptLabel');
 
   // ---- voice pipeline: mic -> /ws/voice -> Whisper -> Claude -> ElevenLabs ----
+  // Hands-free by design: once a session starts, voice activity detection
+  // decides when you start/stop talking -- no per-turn button presses.
   var ws = null;
   var mediaRecorder = null;
   var audioChunks = [];
   var transcriptCleared = false;
-  var PHASE = { IDLE: 'idle', RECORDING: 'recording', PROCESSING: 'processing', SPEAKING: 'speaking' };
+  var PHASE = { IDLE: 'idle', ARMED: 'armed', PROCESSING: 'processing', SPEAKING: 'speaking' };
   var phase = PHASE.IDLE;
+  var sessionActive = false;
+
+  var audioCtx = null, analyser = null, micStream = null, vadRaf = null;
+  var speechActive = false, silenceStartedAt = null, speechStartedAt = null, pendingSend = false;
+  var SPEECH_RMS_THRESHOLD = 6;    // 0-128 scale off a 128-centered time-domain signal
+  var SILENCE_HANG_MS = 2400;      // how long you can pause before the utterance is considered done
+  var MIN_UTTERANCE_MS = 300;      // ignore blips shorter than this
 
   function setPresence(newPhase, captionText, subText) {
     phase = newPhase;
-    listening = (newPhase === PHASE.RECORDING || newPhase === PHASE.SPEAKING);
+    listening = (newPhase === PHASE.ARMED || newPhase === PHASE.SPEAKING);
     statusVal.textContent = newPhase === PHASE.IDLE ? 'STANDBY' : 'ONLINE';
-    systemVal.textContent = { idle: 'IDLE', recording: 'LISTENING', processing: 'THINKING', speaking: 'SPEAKING' }[newPhase];
+    systemVal.textContent = { idle: 'IDLE', armed: 'LISTENING', processing: 'THINKING', speaking: 'SPEAKING' }[newPhase];
     caption.textContent = captionText;
     sub.textContent = subText;
   }
@@ -754,8 +851,9 @@
           addTranscriptLine('JARVIS', msg.text);
         } else if (msg.type === 'error') {
           addTranscriptLine('JARVIS', '[' + msg.stage + ' error] ' + msg.message);
-          micBtn.disabled = false;
-          setPresence(PHASE.IDLE, 'SYSTEM ON STANDBY', 'Press listen to start a session');
+          if (sessionActive) {
+            setPresence(PHASE.ARMED, 'SYSTEM ACTIVE & LISTENING', 'Listening — just start talking');
+          }
         }
       } else {
         // binary MP3 reply audio
@@ -763,15 +861,16 @@
         var url = URL.createObjectURL(blob);
         var audio = new Audio(url);
         setPresence(PHASE.SPEAKING, 'SYSTEM SPEAKING', 'Playing response');
-        audio.addEventListener('ended', function () {
+        function backToListeningOrOff() {
           URL.revokeObjectURL(url);
-          micBtn.disabled = false;
-          setPresence(PHASE.IDLE, 'SYSTEM ON STANDBY', 'Press listen to start a session');
-        });
-        audio.play().catch(function () {
-          micBtn.disabled = false;
-          setPresence(PHASE.IDLE, 'SYSTEM ON STANDBY', 'Press listen to start a session');
-        });
+          if (sessionActive) {
+            setPresence(PHASE.ARMED, 'SYSTEM ACTIVE & LISTENING', 'Listening — just start talking');
+          } else {
+            setPresence(PHASE.IDLE, 'SYSTEM ON STANDBY', 'Press start session to begin');
+          }
+        }
+        audio.addEventListener('ended', backToListeningOrOff);
+        audio.play().catch(backToListeningOrOff);
       }
     });
 
@@ -781,52 +880,115 @@
   ws = connectSocket();
 
   micBtn.addEventListener('click', function () {
-    if (phase === PHASE.IDLE) {
-      startRecording();
-    } else if (phase === PHASE.RECORDING) {
-      stopRecording();
-    }
+    if (!sessionActive) startSession(); else endSession();
   });
 
-  function startRecording() {
+  function startSession() {
     if (!navigator.mediaDevices || !window.MediaRecorder) {
       addTranscriptLine('JARVIS', 'This browser does not support microphone capture.');
       return;
     }
-    navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
-      audioChunks = [];
-      var mimeType = MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : '';
-      mediaRecorder = mimeType ? new MediaRecorder(stream, { mimeType: mimeType }) : new MediaRecorder(stream);
-      mediaRecorder.addEventListener('dataavailable', function (e) {
-        if (e.data.size > 0) audioChunks.push(e.data);
-      });
-      mediaRecorder.addEventListener('stop', function () {
-        stream.getTracks().forEach(function (t) { t.stop(); });
-        var blob = new Blob(audioChunks, { type: mediaRecorder.mimeType || 'audio/webm' });
-        if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(blob);
-          micBtn.disabled = true;
-          setPresence(PHASE.PROCESSING, 'PROCESSING', 'Transcribing and thinking…');
-        } else {
-          addTranscriptLine('JARVIS', 'Voice backend not reachable — start it with: python backend/server.py');
-          setPresence(PHASE.IDLE, 'SYSTEM ON STANDBY', 'Press listen to start a session');
-        }
-      });
-      mediaRecorder.start();
-      micLabel.textContent = 'STOP';
+    var audioConstraints = {
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+    };
+    navigator.mediaDevices.getUserMedia(audioConstraints).then(function (stream) {
+      micStream = stream;
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      analyser = audioCtx.createAnalyser();
+      analyser.fftSize = 2048;
+      audioCtx.createMediaStreamSource(stream).connect(analyser);
+
+      sessionActive = true;
+      speechActive = false;
+      silenceStartedAt = null;
+      micLabel.textContent = 'END SESSION';
       micBtn.setAttribute('data-active', 'true');
       micBtn.setAttribute('aria-pressed', 'true');
-      setPresence(PHASE.RECORDING, 'SYSTEM ACTIVE & LISTENING', 'Speech recognition active — click stop when done');
+
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        setPresence(PHASE.PROCESSING, 'WAKING UP', 'Saying hello…');
+        ws.send(JSON.stringify({ type: 'greet' }));
+      } else {
+        addTranscriptLine('JARVIS', 'Voice backend not reachable — start it, then click Start Session again.');
+        setPresence(PHASE.ARMED, 'SYSTEM ACTIVE & LISTENING', 'Listening — just start talking');
+      }
+      vadTick(); // idles until phase becomes ARMED (either now, or once the greeting finishes playing)
     }).catch(function () {
       addTranscriptLine('JARVIS', 'Microphone permission was denied.');
     });
   }
 
-  function stopRecording() {
-    micLabel.textContent = 'LISTEN';
+  function endSession() {
+    sessionActive = false;
+    if (vadRaf) cancelAnimationFrame(vadRaf);
+    if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+      pendingSend = false; // user ended the session mid-utterance -- discard, don't send
+      mediaRecorder.stop();
+    }
+    if (micStream) micStream.getTracks().forEach(function (t) { t.stop(); });
+    if (audioCtx) audioCtx.close();
+    micLabel.textContent = 'START SESSION';
     micBtn.setAttribute('data-active', 'false');
     micBtn.setAttribute('aria-pressed', 'false');
-    if (mediaRecorder && mediaRecorder.state !== 'inactive') mediaRecorder.stop();
+    setPresence(PHASE.IDLE, 'SYSTEM ON STANDBY', 'Press start session to begin');
+  }
+
+  function beginUtteranceRecording() {
+    audioChunks = [];
+    var mimeType = MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : '';
+    var recorderOpts = mimeType ? { mimeType: mimeType, audioBitsPerSecond: 128000 } : { audioBitsPerSecond: 128000 };
+    mediaRecorder = new MediaRecorder(micStream, recorderOpts);
+    mediaRecorder.addEventListener('dataavailable', function (e) {
+      if (e.data.size > 0) audioChunks.push(e.data);
+    });
+    mediaRecorder.addEventListener('stop', function () {
+      if (!pendingSend) return;
+      pendingSend = false;
+      var blob = new Blob(audioChunks, { type: mediaRecorder.mimeType || 'audio/webm' });
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(blob);
+        setPresence(PHASE.PROCESSING, 'PROCESSING', 'Transcribing and thinking…');
+      } else {
+        addTranscriptLine('JARVIS', 'Voice backend not reachable — start it with: python backend/server.py');
+        if (sessionActive) setPresence(PHASE.ARMED, 'SYSTEM ACTIVE & LISTENING', 'Listening — just start talking');
+      }
+    });
+    mediaRecorder.start();
+  }
+
+  function vadTick() {
+    if (!sessionActive) return;
+    if (phase === PHASE.ARMED) {
+      var data = new Uint8Array(analyser.fftSize);
+      analyser.getByteTimeDomainData(data);
+      var sumSquares = 0;
+      for (var i = 0; i < data.length; i++) {
+        var v = data[i] - 128;
+        sumSquares += v * v;
+      }
+      var rms = Math.sqrt(sumSquares / data.length);
+      var now = performance.now();
+
+      if (rms > SPEECH_RMS_THRESHOLD) {
+        if (!speechActive) {
+          speechActive = true;
+          speechStartedAt = now;
+          beginUtteranceRecording();
+        }
+        silenceStartedAt = null;
+      } else if (speechActive) {
+        if (silenceStartedAt === null) silenceStartedAt = now;
+        var longEnough = (now - speechStartedAt) > MIN_UTTERANCE_MS;
+        var quietEnough = (now - silenceStartedAt) > SILENCE_HANG_MS;
+        if (longEnough && quietEnough) {
+          speechActive = false;
+          silenceStartedAt = null;
+          pendingSend = true;
+          mediaRecorder.stop();
+        }
+      }
+    }
+    vadRaf = requestAnimationFrame(vadTick);
   }
 })();
 </script>
