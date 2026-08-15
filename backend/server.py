@@ -54,25 +54,21 @@ def load_context() -> str:
 
 
 SYSTEM_PROMPT_TEMPLATE = """You are Jarvis, the user's personal voice assistant. \
-Keep replies short and conversational -- this is spoken aloud, not read as text. \
-Ground your answers in the context below when relevant; don't invent facts about \
-the user that aren't in it.
-
-CRITICAL: before replying, identify the language of ONLY the most recent user \
-message below (ignore what language earlier turns were in -- people switch \
-languages mid-conversation and each turn is judged independently). Reply in \
-that exact language. If the latest message is in English, reply in English. \
-Do not let earlier turns' language influence this choice.
+Always reply in English, regardless of what language the input appears to be \
+in -- this deployment is English-only end to end. Keep replies to 1-2 short \
+sentences -- this is spoken aloud, not read as text, and brevity keeps latency \
+low. Ground your answers in the context below when relevant; don't invent \
+facts about the user that aren't in it.
 
 {context}
 """
 
 GREETING_SYSTEM_PROMPT = """You are Jarvis, the user's personal voice assistant. \
-A session just started -- greet them warmly in one short sentence, using their \
-first name from the context below if you know it (e.g. "Welcome back, Abdul."). \
-Optionally mention one relevant thing from context (like what's next on their \
-schedule) only if it's natural and brief. Do not ask a question. Reply in \
-English unless the context strongly implies another language.
+Always reply in English. A session just started -- greet them warmly in one \
+short sentence, using their first name from the context below if you know it \
+(e.g. "Welcome back, Abdul."). Optionally mention one relevant thing from \
+context (like what's next on their schedule) only if it's natural and brief. \
+Do not ask a question.
 
 {context}
 """
@@ -97,7 +93,7 @@ async def transcribe(audio_bytes: bytes) -> str:
         raise RuntimeError("OPENAI_API_KEY is not set — add it to backend/.env")
     buf = io.BytesIO(audio_bytes)
     buf.name = "utterance.webm"
-    result = openai_client.audio.transcriptions.create(model="gpt-4o-transcribe", file=buf)
+    result = openai_client.audio.transcriptions.create(model="gpt-4o-transcribe", file=buf, language="en")
     return result.text.strip()
 
 
@@ -106,7 +102,7 @@ async def ask_claude(history: list[dict], context: str) -> str:
         raise RuntimeError("ANTHROPIC_API_KEY is not set — add it to backend/.env")
     resp = anthropic_client.messages.create(
         model="claude-sonnet-5",
-        max_tokens=400,
+        max_tokens=150,
         system=SYSTEM_PROMPT_TEMPLATE.format(context=context or "(no context files yet)"),
         messages=history,
     )
@@ -135,7 +131,7 @@ async def synthesize(text: str) -> bytes:
         raise RuntimeError("ELEVENLABS_API_KEY is not set — add it to backend/.env")
     url = f"https://api.elevenlabs.io/v1/text-to-speech/{ELEVENLABS_VOICE_ID}"
     headers = {"xi-api-key": ELEVENLABS_API_KEY, "Content-Type": "application/json"}
-    payload = {"text": text, "model_id": "eleven_multilingual_v2"}
+    payload = {"text": text, "model_id": "eleven_flash_v2"}
     async with httpx.AsyncClient(timeout=30.0) as client:
         resp = await client.post(url, headers=headers, json=payload)
         resp.raise_for_status()
